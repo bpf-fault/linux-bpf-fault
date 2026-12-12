@@ -161,6 +161,7 @@ vm_fault_t handle_bpf_fault_wp(struct vm_fault *vmf)
 	struct folio *folio = NULL;
 	size_t folio_off = 0;
 	struct fault_ops *ops;
+	bool retry = false;
 	void *kaddr;
 	int err;
 
@@ -222,12 +223,26 @@ vm_fault_t handle_bpf_fault_wp(struct vm_fault *vmf)
 					    PAGE_SIZE;
 				folio_get(folio);
 			}
+		} else {
+			/*
+			 * The PTE changed while the fault lock was dropped
+			 * (migration, swap-out, zap).  Do not call the program
+			 * with a NULL page, which it cannot tell apart from the
+			 * zero page: retry, and if the page is still protected
+			 * the fault comes back here with the real page.
+			 */
+			retry = true;
 		}
 		pte_unmap_unlock(ptep, ptl);
 	}
 
 out_no_page:
 	bpf_fault_unlock_vma(vma);
+
+	if (retry) {
+		ret = VM_FAULT_RETRY;
+		goto out_put_ctx;
+	}
 
 	if (folio)
 		kaddr = kmap_local_folio(folio, folio_off);
