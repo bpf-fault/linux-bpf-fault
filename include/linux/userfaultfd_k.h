@@ -47,6 +47,13 @@ struct bpf_fault_ctx {
 	bool fork_notified;
 	/* BPF_FAULT_FLAG_WP_UNPOPULATED: use uffd-wp markers on none ptes */
 	bool wp_unpopulated;
+	/*
+	 * Bumped by every write-protect enable on a range of this context.
+	 * A WP fault samples it before running the program and resolves
+	 * (clears the uffd-wp bit) only if it is unchanged, so a protect
+	 * that raced with the fault is not undone; the fault retries.
+	 */
+	atomic_t wp_seq;
 	/* mm with one or more vmas attached to this bpf_fault_ctx */
 	struct mm_struct *mm;
 	/* bpf link attached to this bpf_fault_ctx */

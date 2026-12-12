@@ -162,6 +162,7 @@ vm_fault_t handle_bpf_fault_wp(struct vm_fault *vmf)
 	size_t folio_off = 0;
 	struct fault_ops *ops;
 	bool retry = false;
+	unsigned int seq;
 	void *kaddr;
 	int err;
 
@@ -249,6 +250,14 @@ out_no_page:
 	else
 		kaddr = NULL;
 
+	/*
+	 * Sample wp_seq before the program runs (and reads any state that
+	 * user space changes before protecting again).  Pairs with the
+	 * barrier after atomic_inc() in bpf_fault_wp_range().
+	 */
+	seq = atomic_read(&ctx->wp_seq);
+	smp_mb();
+
 	/* Set up BPF context and call the WP fault handler */
 	ops_ctx.address = vmf->address;
 	ops_ctx.real_address = vmf->real_address;
@@ -306,7 +315,15 @@ out_no_page:
 			goto out_unlock;
 
 		pte = ptep_get(ptep);
-		if (pte_present(pte) && pte_uffd_wp(pte)) {
+		/*
+		 * If the range was write-protected again since the program
+		 * ran, user space may have acted on what the program recorded
+		 * (e.g. re-protected this page): leave the bit set and let the
+		 * fault retry, which runs the program again.
+		 */
+		smp_mb();
+		if (pte_present(pte) && pte_uffd_wp(pte) &&
+		    atomic_read(&ctx->wp_seq) == seq) {
 			pte = pte_clear_uffd_wp(pte);
 			set_pte_at(mm, address, ptep, pte);
 		}
@@ -575,6 +592,7 @@ struct bpf_fault_ctx *bpf_fault_ctx_alloc(void)
 	refcount_set(&ctx->refcount, 1);
 	ctx->flags = 0;
 	ctx->released = false;
+	atomic_set(&ctx->wp_seq, 0);
 	ctx->inherited = 0;
 	ctx->parent_link_id = 0;
 	ctx->fork_notified = false;
@@ -610,6 +628,7 @@ struct bpf_fault_ctx *bpf_fault_ctx_alloc_for_mm(struct mm_struct *mm,
 	refcount_set(&ctx->refcount, 1);
 	ctx->flags = parent->flags;
 	ctx->released = false;
+	atomic_set(&ctx->wp_seq, 0);
 	ctx->inherited = 1;
 	ctx->parent_link_id = 0;
 	ctx->fork_notified = false;
@@ -1538,10 +1557,19 @@ int bpf_fault_wp_range(struct mm_struct *mm, unsigned long start,
 		_start = max(dst_vma->vm_start, start);
 		_end = min(dst_vma->vm_end, end);
 
-		if (enable_wp)
+		if (enable_wp) {
+			struct bpf_fault_ctx *ctx =
+				dst_vma->vm_userfaultfd_ctx.bpf_ctx;
+
 			mm_cp_flags = MM_CP_UFFD_WP;
-		else
+			/* see handle_bpf_fault_wp() */
+			if (ctx) {
+				atomic_inc(&ctx->wp_seq);
+				smp_mb__after_atomic();
+			}
+		} else {
 			mm_cp_flags = MM_CP_UFFD_WP_RESOLVE;
+		}
 
 		if (!enable_wp &&
 		    vma_wants_manual_pte_write_upgrade(dst_vma))
