@@ -1168,6 +1168,13 @@ enum bpf_link_type {
 /* Flags for BPF_LINK_CREATE with BPF_LINK_TYPE_FAULT_OPS */
 #define BPF_FAULT_FLAG_WP	(1U << 0)
 #define BPF_FAULT_FLAG_INHERIT	(1U << 1)
+/*
+ * With BPF_FAULT_FLAG_WP on anonymous memory, also write-protect
+ * unpopulated (none) PTEs by installing uffd-wp PTE markers, so that the
+ * first write to a page that was not present when protection was applied
+ * still invokes handle_wp_fault().  Analogous to UFFD_FEATURE_WP_UNPOPULATED.
+ */
+#define BPF_FAULT_FLAG_WP_UNPOPULATED	(1U << 2)
 
 enum bpf_perf_event_type {
 	BPF_PERF_EVENT_UNSPEC = 0,

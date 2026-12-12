@@ -546,8 +546,9 @@ static inline pte_marker copy_pte_marker(
 	/* Always copy error entries. */
 	pte_marker dstm = srcm & (PTE_MARKER_POISONED | PTE_MARKER_GUARD);
 
-	/* Only copy PTE markers if UFFD register matches. */
-	if ((srcm & PTE_MARKER_UFFD_WP) && userfaultfd_wp(dst_vma))
+	/* Only copy PTE markers if UFFD (or bpf_fault WP) register matches. */
+	if ((srcm & PTE_MARKER_UFFD_WP) &&
+	    (userfaultfd_wp(dst_vma) || bpf_fault_wp_unpopulated(dst_vma)))
 		dstm |= PTE_MARKER_UFFD_WP;
 
 	return dstm;

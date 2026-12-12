@@ -563,6 +563,7 @@ struct bpf_fault_ctx *bpf_fault_ctx_alloc(void)
 	ctx->inherited = 0;
 	ctx->parent_link_id = 0;
 	ctx->fork_notified = false;
+	ctx->wp_unpopulated = false;
 	ctx->prog = NULL;
 	ctx->mm = current->mm;
 	mmgrab(ctx->mm);
@@ -597,6 +598,7 @@ struct bpf_fault_ctx *bpf_fault_ctx_alloc_for_mm(struct mm_struct *mm,
 	ctx->inherited = 1;
 	ctx->parent_link_id = 0;
 	ctx->fork_notified = false;
+	ctx->wp_unpopulated = parent->wp_unpopulated;
 	ctx->mm = mm;
 	mmgrab(mm);
 	ctx->prog = child_link;
@@ -863,6 +865,9 @@ int bpf_fault_register(struct bpf_fault_ctx *ctx, __u64 start, __u64 len,
 		       __u32 flags)
 {
 	ctx->flags = flags;
+	WRITE_ONCE(ctx->wp_unpopulated,
+		   (flags & BPF_FAULT_FLAG_WP) &&
+		   (flags & BPF_FAULT_FLAG_WP_UNPOPULATED));
 	return __bpf_fault_register_range(ctx, start, len);
 }
 
@@ -990,6 +995,7 @@ static bool bpf_fault_is_valid_access(int off, int size,
 	const char *fname = prog->aux->attach_func_name;
 	bool is_wp = fname && !strcmp(fname, "handle_wp_fault");
 	bool is_fork = fname && !strcmp(fname, "handle_fork");
+	bool is_remove = fname && !strcmp(fname, "handle_remove");
 
 	if (off < 0 || off >= sizeof(__u64) * MAX_BPF_FUNC_ARGS)
 		return false;
@@ -1003,13 +1009,14 @@ static bool bpf_fault_is_valid_access(int off, int size,
 		return btf_ctx_access(off, size, type, prog, info);
 
 	/*
-	 * For handle_page_fault and handle_wp_fault: arg1 is the page
-	 * pointer (PTR_TO_MEM, PAGE_SIZE bounds).  For handle_page_fault
-	 * the page is writable; for handle_wp_fault it is read-only
-	 * (may also be NULL if the page table walk failed).
+	 * For handle_page_fault, handle_wp_fault and handle_remove: arg1 is
+	 * the page pointer (PTR_TO_MEM, PAGE_SIZE bounds).  For
+	 * handle_page_fault the page is writable; for handle_wp_fault and
+	 * handle_remove it is read-only and may be NULL (page table walk
+	 * failed, or contents not resident).
 	 */
 	if (off == sizeof(__u64)) {
-		info->reg_type = is_wp ?
+		info->reg_type = (is_wp || is_remove) ?
 			PTR_TO_MEM | PTR_MAYBE_NULL | MEM_RDONLY :
 			PTR_TO_MEM;
 		info->mem_size = PAGE_SIZE;
@@ -1220,6 +1227,212 @@ void bpf_fault_fork_notify(struct task_struct *child)
 	}
 }
 
+/*
+ * Invoke the handle_remove() callback for a single page.  Called without
+ * the PTE lock held.  @folio (if non-NULL) is referenced by the caller.
+ */
+static void bpf_fault_call_remove(struct bpf_fault_ctx *ctx,
+				  unsigned long addr, u32 fault_type,
+				  struct folio *folio, size_t folio_off,
+				  bool zero)
+{
+	struct bpf_fault_ops_ctx ops_ctx;
+	struct fault_ops *ops;
+	void *kaddr = NULL;
+
+	if (folio)
+		kaddr = kmap_local_folio(folio, folio_off);
+	else if (zero)
+		kaddr = kmap_local_page(ZERO_PAGE(0));
+
+	ops_ctx.address = addr;
+	ops_ctx.real_address = addr;
+	ops_ctx.fault_type = fault_type;
+
+	rcu_read_lock();
+	ops = bpf_fault_ops_map(ctx->prog);
+	if (ops && ops->handle_remove)
+		ops->handle_remove(&ops_ctx, kaddr);
+	rcu_read_unlock();
+
+	if (kaddr)
+		kunmap_local(kaddr);
+}
+
+/*
+ * Report the still write-protected PTEs in [addr, end), which must lie
+ * within a single PMD.  The PTE lock is dropped around each callback, so
+ * the page table is re-walked from the next address afterwards.
+ */
+static void bpf_fault_remove_pmd_range(struct bpf_fault_ctx *ctx,
+				       struct vm_area_struct *vma, pmd_t *pmd,
+				       unsigned long addr, unsigned long end,
+				       u32 fault_type)
+{
+	struct mm_struct *mm = vma->vm_mm;
+	int retries = 0;
+
+	while (addr < end) {
+		struct folio *folio = NULL;
+		size_t folio_off = 0;
+		bool zero = false, report = false, wait_migration = false;
+		pte_t *start_pte, *pte;
+		spinlock_t *ptl;
+		pmd_t pmdval;
+
+		pmdval = pmdp_get_lockless(pmd);
+		if (pmd_none(pmdval))
+			return;
+		if (pmd_trans_huge(pmdval)) {
+			/*
+			 * bpf_fault suppresses THP in registered VMAs, but a
+			 * huge page may predate registration.  Split it so
+			 * per-page write protection can be inspected.
+			 */
+			if (retries++ > 3)
+				return;
+			split_huge_pmd(vma, pmd, addr);
+			continue;
+		}
+
+		start_pte = pte = pte_offset_map_lock(mm, pmd, addr, &ptl);
+		if (!pte) {
+			if (retries++ > 3)
+				return;
+			continue;
+		}
+
+		for (; addr < end; pte++, addr += PAGE_SIZE) {
+			pte_t ptent = ptep_get(pte);
+
+			if (pte_none(ptent))
+				continue;
+
+			if (pte_present(ptent)) {
+				struct page *page;
+
+				if (!pte_uffd_wp(ptent))
+					continue;
+				page = vm_normal_page(vma, addr, ptent);
+				if (page) {
+					folio = page_folio(page);
+					folio_off = folio_page_idx(folio, page) *
+						    PAGE_SIZE;
+					folio_get(folio);
+				} else if (is_zero_pfn(pte_pfn(ptent))) {
+					zero = true;
+				} else {
+					continue;
+				}
+			} else {
+				swp_entry_t entry = pte_to_swp_entry(ptent);
+
+				if (is_pte_marker_entry(entry)) {
+					/* Protected but never populated: zero. */
+					if (!(pte_marker_get(entry) &
+					      PTE_MARKER_UFFD_WP))
+						continue;
+					zero = true;
+				} else if (!pte_swp_uffd_wp(ptent)) {
+					continue;
+				} else if (is_migration_entry(entry)) {
+					wait_migration = true;
+					break;
+				}
+				/* Otherwise not resident: report NULL. */
+			}
+			report = true;
+			break;
+		}
+		pte_unmap_unlock(start_pte, ptl);
+
+		if (wait_migration) {
+			migration_entry_wait(mm, pmd, addr);
+			continue;
+		}
+		if (!report)
+			return;
+
+		bpf_fault_call_remove(ctx, addr, fault_type, folio, folio_off,
+				      zero);
+		if (folio)
+			folio_put(folio);
+		addr += PAGE_SIZE;
+		retries = 0;
+	}
+}
+
+/*
+ * Notify a bpf_fault WP handler that pages in [start, end) of @vma are
+ * about to be discarded (madvise(MADV_DONTNEED/FREE/REMOVE) or munmap()).
+ *
+ * handle_remove() is invoked once for each page whose write protection is
+ * still in place, with a read-only view of its contents.  Because the
+ * page is still write-protected, those contents are exactly what they
+ * were when protection was applied, so a snapshotting handler can save
+ * the pre-image before the kernel throws it away.  Without this, a
+ * snapshot would silently lose such pages: the uffd-wp bit (and any
+ * marker) is dropped when an anonymous PTE is zapped.
+ *
+ * Called with the mmap lock (or the VMA lock) held, before any PTEs are
+ * zapped.  The callback itself is not sleepable.
+ */
+void bpf_fault_notify_remove(struct vm_area_struct *vma, unsigned long start,
+			     unsigned long end, u32 fault_type)
+{
+	struct mm_struct *mm = vma->vm_mm;
+	struct bpf_fault_ctx *ctx;
+	struct fault_ops *ops;
+	unsigned long addr, next;
+	bool has_cb;
+
+	if (!bpf_fault_wp(vma) || is_vm_hugetlb_page(vma))
+		return;
+
+	ctx = vma->vm_userfaultfd_ctx.bpf_ctx;
+	if (!ctx || !ctx->prog || READ_ONCE(ctx->released))
+		return;
+
+	rcu_read_lock();
+	ops = bpf_fault_ops_map(ctx->prog);
+	has_cb = ops && ops->handle_remove;
+	rcu_read_unlock();
+	if (!has_cb)
+		return;
+
+	start = max(start, vma->vm_start);
+	end = min(end, vma->vm_end);
+
+	for (addr = start; addr < end; addr = next) {
+		pgd_t *pgd;
+		p4d_t *p4d;
+		pud_t *pud;
+		pud_t pudval;
+
+		pgd = pgd_offset(mm, addr);
+		if (pgd_none(*pgd) || pgd_bad(*pgd)) {
+			next = pgd_addr_end(addr, end);
+			continue;
+		}
+		p4d = p4d_offset(pgd, addr);
+		if (p4d_none(*p4d) || p4d_bad(*p4d)) {
+			next = p4d_addr_end(addr, end);
+			continue;
+		}
+		pud = pud_offset(p4d, addr);
+		pudval = pudp_get(pud);
+		if (pud_none(pudval) || pud_bad(pudval) || pud_leaf(pudval)) {
+			next = pud_addr_end(addr, end);
+			continue;
+		}
+
+		next = pmd_addr_end(addr, end);
+		bpf_fault_remove_pmd_range(ctx, vma, pmd_offset(pud, addr),
+					   addr, next, fault_type);
+		cond_resched();
+	}
+}
+
 static int bpf_fault_reg(void *kdata, struct bpf_link *link)
 {
 	return 0;
@@ -1264,10 +1477,16 @@ static void __bpf_fault_handle_fork(struct bpf_fault_fork_info *ctx)
 {
 }
 
+static void __bpf_fault_handle_remove(struct bpf_fault_ops_ctx *ctx,
+				      unsigned char *page)
+{
+}
+
 static struct fault_ops __bpf_fault_ops = {
 	.handle_page_fault = __bpf_fault_handle_page_fault,
 	.handle_wp_fault = __bpf_fault_handle_wp_fault,
 	.handle_fork = __bpf_fault_handle_fork,
+	.handle_remove = __bpf_fault_handle_remove,
 };
 
 /*

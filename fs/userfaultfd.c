@@ -865,7 +865,7 @@ bool userfaultfd_remove(struct vm_area_struct *vma,
 	struct userfaultfd_ctx *ctx;
 	struct userfaultfd_wait_queue ewq;
 
-	/* TODO: implement bpf_fault remove notification. */
+	/* bpf_fault VMAs are notified via bpf_fault_notify_remove(). */
 	if (vma->vm_flags & (VM_BPF_FAULT | VM_BPF_FAULT_WP))
 		return true;
 
@@ -909,7 +909,7 @@ int userfaultfd_unmap_prep(struct vm_area_struct *vma, unsigned long start,
 	struct userfaultfd_unmap_ctx *unmap_ctx;
 	struct userfaultfd_ctx *ctx;
 
-	/* TODO: implement bpf_fault unmap notification. */
+	/* bpf_fault VMAs are notified via bpf_fault_notify_remove(). */
 	if (vma->vm_flags & (VM_BPF_FAULT | VM_BPF_FAULT_WP))
 		return 0;
 

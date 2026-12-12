@@ -45,6 +45,8 @@ struct bpf_fault_ctx {
 	u32 parent_link_id;
 	/* set during bpf_fault_fork_notify() to deduplicate callbacks */
 	bool fork_notified;
+	/* BPF_FAULT_FLAG_WP_UNPOPULATED: use uffd-wp markers on none ptes */
+	bool wp_unpopulated;
 	/* mm with one or more vmas attached to this bpf_fault_ctx */
 	struct mm_struct *mm;
 	/* bpf link attached to this bpf_fault_ctx */
@@ -68,6 +70,20 @@ static inline bool bpf_fault_wp(struct vm_area_struct *vma)
 static inline bool bpf_fault_pte_wp(struct vm_area_struct *vma, pte_t pte)
 {
 	return bpf_fault_wp(vma) && pte_uffd_wp(pte);
+}
+
+/*
+ * Anonymous bpf_fault WP VMAs registered with BPF_FAULT_FLAG_WP_UNPOPULATED
+ * write-protect none ptes with uffd-wp pte markers.
+ */
+static inline bool bpf_fault_wp_unpopulated(struct vm_area_struct *vma)
+{
+	struct bpf_fault_ctx *ctx;
+
+	if (!bpf_fault_wp(vma) || !vma_is_anonymous(vma))
+		return false;
+	ctx = vma->vm_userfaultfd_ctx.bpf_ctx;
+	return ctx && READ_ONCE(ctx->wp_unpopulated);
 }
 
 vm_fault_t handle_bpf_fault(struct vm_fault *vmf, bool can_complete);
@@ -95,6 +111,8 @@ struct bpf_fault_ctx *bpf_fault_find_inherited_ctx(struct mm_struct *mm,
 						   u32 parent_link_id);
 u32 bpf_fault_ops_link_id(struct bpf_fault_ops_link *link);
 void bpf_fault_fork_notify(struct task_struct *child);
+void bpf_fault_notify_remove(struct vm_area_struct *vma, unsigned long start,
+			     unsigned long end, u32 fault_type);
 #else
 static inline struct bpf_fault_ctx *bpf_fault_ctx_alloc_for_mm(
 		struct mm_struct *mm, struct bpf_fault_ctx *parent)
@@ -103,6 +121,9 @@ static inline struct bpf_fault_ctx *bpf_fault_ctx_alloc_for_mm(
 }
 static inline void bpf_fault_exit_mm(struct mm_struct *mm) {}
 static inline void bpf_fault_fork_notify(struct task_struct *child) {}
+static inline void bpf_fault_notify_remove(struct vm_area_struct *vma,
+					   unsigned long start,
+					   unsigned long end, u32 fault_type) {}
 #endif
 
 /*
@@ -543,10 +564,23 @@ static inline bool vma_has_uffd_without_event_remap(struct vm_area_struct *vma)
 	return false;
 }
 
+static inline bool bpf_fault_wp_unpopulated(struct vm_area_struct *vma)
+{
+	return false;
+}
+
+static inline void bpf_fault_notify_remove(struct vm_area_struct *vma,
+					   unsigned long start,
+					   unsigned long end, u32 fault_type) {}
+
 #endif /* CONFIG_USERFAULTFD */
 
 static inline bool userfaultfd_wp_use_markers(struct vm_area_struct *vma)
 {
+	/* bpf_fault WP on anonymous memory, opted in to marker use */
+	if (bpf_fault_wp_unpopulated(vma))
+		return true;
+
 	/* Only wr-protect mode uses pte markers */
 	if (!userfaultfd_wp(vma))
 		return false;

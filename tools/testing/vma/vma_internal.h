@@ -1026,6 +1026,19 @@ static inline void anon_vma_merge(struct vm_area_struct *,
 {
 }
 
+#define BPF_FAULT_UNMAP 3
+
+static inline void bpf_fault_notify_remove(struct vm_area_struct *vma,
+					   unsigned long start,
+					   unsigned long end,
+					   unsigned int fault_type)
+{
+	(void)vma;
+	(void)start;
+	(void)end;
+	(void)fault_type;
+}
+
 static inline int userfaultfd_unmap_prep(struct vm_area_struct *vma,
 					 unsigned long start,
 					 unsigned long end,

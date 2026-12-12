@@ -32,6 +32,9 @@ struct fault_ops *bpf_fault_ops_map(struct bpf_fault_ops_link *link)
 	struct bpf_struct_ops_map *st_map;
 
 	st_map = (struct bpf_struct_ops_map *)rcu_dereference(link->map);
+	/* NULL while the link is still being created */
+	if (!st_map)
+		return NULL;
 	return (struct fault_ops *)st_map->kvalue.data;
 }
 
@@ -156,7 +159,13 @@ int bpf_fault_ops_link_create(union bpf_attr *attr)
 	struct bpf_map *map;
 	int err;
 
-	if (attr->link_create.fault.flags & ~(BPF_FAULT_FLAG_WP | BPF_FAULT_FLAG_INHERIT))
+	if (attr->link_create.fault.flags & ~(BPF_FAULT_FLAG_WP |
+					      BPF_FAULT_FLAG_INHERIT |
+					      BPF_FAULT_FLAG_WP_UNPOPULATED))
+		return -EINVAL;
+	/* Marker-based protection of none ptes only makes sense with WP. */
+	if ((attr->link_create.fault.flags & BPF_FAULT_FLAG_WP_UNPOPULATED) &&
+	    !(attr->link_create.fault.flags & BPF_FAULT_FLAG_WP))
 		return -EINVAL;
 
 	map = bpf_map_get(attr->link_create.map_fd);

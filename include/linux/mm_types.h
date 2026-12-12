@@ -711,12 +711,14 @@ struct vm_userfaultfd_ctx {};
 enum {
 	BPF_FAULT_MISSING,	/* Page not present (missing fault) */
 	BPF_FAULT_WP,		/* Write-protection fault */
+	BPF_FAULT_REMOVE,	/* WP page discarded by madvise() (handle_remove) */
+	BPF_FAULT_UNMAP,	/* WP page discarded by munmap() (handle_remove) */
 };
 
 struct bpf_fault_ops_ctx {
 	unsigned long address;      /* faulting virtual address - page aligned */
 	unsigned long real_address; /* faulting virtual address - exact */
-	__u32 fault_type;           /* BPF_FAULT_MISSING or BPF_FAULT_WP */
+	__u32 fault_type;           /* BPF_FAULT_{MISSING,WP,REMOVE,UNMAP} */
 };
 
 struct bpf_fault_fork_info {
@@ -730,6 +732,17 @@ struct fault_ops {
 	int (*handle_wp_fault)(struct bpf_fault_ops_ctx *ctx,
 			       unsigned char *page);
 	void (*handle_fork)(struct bpf_fault_fork_info *ctx);
+	/*
+	 * Called for each page in a WP-registered range whose write
+	 * protection has not been resolved, immediately before its contents
+	 * are discarded by madvise(MADV_DONTNEED/MADV_FREE/MADV_REMOVE) or
+	 * munmap().  @page is a read-only mapping of the page's current
+	 * (i.e. still write-protected, hence unmodified) contents, the zero
+	 * page for a protected unpopulated PTE, or NULL if the contents are
+	 * not resident (swapped out).  Not sleepable.
+	 */
+	void (*handle_remove)(struct bpf_fault_ops_ctx *ctx,
+			      unsigned char *page);
 };
 
 struct anon_vma_name {

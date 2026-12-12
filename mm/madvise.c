@@ -916,6 +916,10 @@ static long madvise_dontneed_free(struct madvise_behavior *madv_behavior)
 	if (range->start == range->end)
 		return 0;
 
+	/* Let a bpf_fault WP handler save pre-images before they are lost. */
+	bpf_fault_notify_remove(madv_behavior->vma, range->start, range->end,
+				BPF_FAULT_REMOVE);
+
 	if (!userfaultfd_remove(madv_behavior->vma, range->start, range->end)) {
 		struct vm_area_struct *vma;
 
@@ -1042,6 +1046,7 @@ static long madvise_remove(struct madvise_behavior *madv_behavior)
 	 * mmap_lock.
 	 */
 	get_file(f);
+	bpf_fault_notify_remove(vma, start, end, BPF_FAULT_REMOVE);
 	if (userfaultfd_remove(vma, start, end)) {
 		/* mmap_lock was not released by userfaultfd_remove() */
 		mmap_read_unlock(mm);

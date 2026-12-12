@@ -1404,6 +1404,13 @@ static int vms_gather_munmap_vmas(struct vma_munmap_struct *vms,
 		else if (is_data_mapping(next->vm_flags))
 			vms->data_vm += nrpages;
 
+		/*
+		 * Give a bpf_fault WP handler the chance to save still
+		 * write-protected pages before they are torn down.
+		 */
+		bpf_fault_notify_remove(next, vms->start, vms->end,
+					BPF_FAULT_UNMAP);
+
 		if (vms->uf) {
 			/*
 			 * If userfaultfd_unmap_prep returns an error the vmas
